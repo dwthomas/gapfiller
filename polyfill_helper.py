@@ -177,6 +177,91 @@ def paired_interpolation(start, end, new_start, new_end, n=10):
               new_start[1] + t * (new_end[1] - new_start[1]))
         yield p1, p2
 
+def connect_swaths(output: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Greedily order line swaths into one path, preserving non-line features."""
+    if output.crs is None:
+        raise ValueError("Swath output must have a coordinate reference system.")
+
+    line_indices = []
+    line_parts = []
+    non_line_indices = []
+    for index, geometry in enumerate(output.geometry):
+        if geometry is None or geometry.is_empty:
+            non_line_indices.append(index)
+        elif geometry.geom_type == "LineString":
+            line_indices.append(index)
+            line_parts.append(geometry)
+        elif geometry.geom_type == "MultiLineString":
+            line_indices.append(index)
+            line_parts.extend(geometry.geoms)
+        else:
+            non_line_indices.append(index)
+
+    if not line_parts:
+        raise ValueError("Swath output contains no line geometries to connect.")
+
+    lines = gpd.GeoDataFrame(geometry=line_parts, crs=output.crs)
+    metric_crs = lines.estimate_utm_crs()
+    if metric_crs is None:
+        raise ValueError("Could not estimate a projected CRS for swath ordering.")
+    metric_lines = lines.to_crs(metric_crs).geometry
+    coordinates = [list(line.coords) for line in metric_lines]
+
+    endpoints = [coords[0] for coords in coordinates] + [
+        coords[-1] for coords in coordinates
+    ]
+    center = np.mean(np.asarray(endpoints), axis=0)
+    start_line, start_at_end = max(
+        (
+            (line_index, at_end)
+            for line_index in range(len(coordinates))
+            for at_end in (False, True)
+        ),
+        key=lambda endpoint: np.linalg.norm(
+            np.asarray(
+                coordinates[endpoint[0]][-1 if endpoint[1] else 0]
+            ) - center
+        ),
+    )
+
+    path_coords = coordinates[start_line]
+    if start_at_end:
+        path_coords = path_coords[::-1]
+    remaining = set(range(len(coordinates))) - {start_line}
+    current = np.asarray(path_coords[-1])
+
+    while remaining:
+        next_line = min(
+            remaining,
+            key=lambda index: min(
+                np.linalg.norm(np.asarray(coordinates[index][0]) - current),
+                np.linalg.norm(np.asarray(coordinates[index][-1]) - current),
+            ),
+        )
+        next_coords = coordinates[next_line]
+        if np.linalg.norm(np.asarray(next_coords[-1]) - current) < np.linalg.norm(
+            np.asarray(next_coords[0]) - current
+        ):
+            next_coords = next_coords[::-1]
+        path_coords.extend(next_coords)
+        current = np.asarray(path_coords[-1])
+        remaining.remove(next_line)
+
+    path = gpd.GeoDataFrame(
+        geometry=[LineString(path_coords)], crs=metric_crs
+    ).to_crs(output.crs)
+    geometry_column = output.geometry.name
+    path_row = output.iloc[[line_indices[0]]].copy()
+    for column in path_row.columns:
+        if column != geometry_column:
+            path_row[column] = None
+    path_row[geometry_column] = path.geometry.iloc[0]
+
+    non_lines = output.iloc[non_line_indices]
+    return gpd.GeoDataFrame(
+        pd.concat([non_lines, path_row], ignore_index=True), crs=output.crs
+    )
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Helper for gapfiller")
     parser.add_argument("--polygon", type=str, default = None, help="Polygon file (GeoJSON)")
@@ -438,4 +523,7 @@ if __name__ == "__main__":
             pd.concat(agent_swaths, ignore_index=True), crs=utils.wgs84
         )
 
-    print(gpd.GeoDataFrame(pd.concat([cdp.to_crs("epsg:4326"), cds.to_crs("epsg:4326")])).to_json())
+    output = gpd.GeoDataFrame(
+        pd.concat([cdp.to_crs("epsg:4326"), cds.to_crs("epsg:4326")])
+    )
+    print(connect_swaths(output).to_json())
