@@ -195,6 +195,12 @@ if __name__ == "__main__":
         help="Extinction curve filename or comma-separated extinction curve. Default: EM302nautilus.txt\nExample: --extinction EM302nautilus.txt or --extinction 0.0 5.6,1608.0 6.6,3000.0 3.133,4000.0 2.205,5000.0 1.644,6000.0 1.198, ..."
     )
     parser.add_argument("--swath", action="store_true", help="Emit swath in addition to centerline.", default=False)
+    parser.add_argument(
+        "--n-agents",
+        type=int,
+        default=1,
+        help="Number of agents. Default: 1.",
+    )
     parser.add_argument("--unmapped_file", type=str, help="Path to output unmapped raster file")
     args = parser.parse_args()
 
@@ -213,7 +219,13 @@ if __name__ == "__main__":
         f"+proj=aeqd +lat_0={lat} +lon_0={lon} +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
     )
 
-    m = utils.Map(polygon.envelope, args.gebco_dir, extinction_file=args.extinction, unmapped_raster_path=args.unmapped_file)
+    m = utils.Map(
+        polygon.envelope,
+        args.gebco_dir,
+        extinction_file=args.extinction,
+        unmapped_raster_path=args.unmapped_file,
+        n_agents=args.n_agents,
+    )
 
 
     data = m.depth_raster
@@ -309,23 +321,53 @@ if __name__ == "__main__":
                 
                     tp = Point((end_wgs84[0] - start_wgs_84[0])/2 + start_wgs_84[0],(end_wgs84[1] - start_wgs_84[1])/2 + start_wgs_84[1])
                     width = m.width_at(tp)
-                    scores = []
-                    new_segs = []
+                    p1_samples = list(
+                        paired_interpolation(start, end, start, end, n=10)
+                    )
+                    p1_coords = np.asarray([p1 for p1, _ in p1_samples])
+                    p1_lon, p1_lat = transformer_localtowgs.transform(
+                        p1_coords[:, 0], p1_coords[:, 1]
+                    )
+                    p1_widths = m.widths_at(np.column_stack((p1_lon, p1_lat)))
+
+                    candidate_segments = []
+                    candidate_samples = []
+                    p2_coords = []
                     for alternative_start, alternative_end in zip(alternatives, alternatives):
                         new_start = (start[0] + normal[0]*alternative_start*2*width, start[1] + normal[1]*alternative_start*2*width)
                         new_end = (end[0] + normal[0]*alternative_end*2*width, end[1] + normal[1]*alternative_end*2*width)
+                        samples = list(
+                            paired_interpolation(
+                                start, end, new_start, new_end, n=10
+                            )
+                        )
+                        candidate_segments.append((new_start, new_end))
+                        candidate_samples.append(samples)
+                        p2_coords.extend(p2 for _, p2 in samples)
+
+                    p2_coords = np.asarray(p2_coords)
+                    p2_lon, p2_lat = transformer_localtowgs.transform(
+                        p2_coords[:, 0], p2_coords[:, 1]
+                    )
+                    p2_widths = m.widths_at(np.column_stack((p2_lon, p2_lat)))
+
+                    scores = []
+                    new_segs = []
+                    for candidate_index, (new_seg, samples) in enumerate(
+                        zip(candidate_segments, candidate_samples)
+                    ):
                         overlaps = []
-                        for p1, p2 in paired_interpolation(start, end, new_start, new_end, n=10):
-                            p1_wgs84 = transformer_localtowgs.transform(p1[0], p1[1]) 
-                            p1_p = Point(p1_wgs84[0], p1_wgs84[1])
-                            p1_width = m.width_at(p1_p)
-                            p2_wgs84 = transformer_localtowgs.transform(p2[0], p2[1])
-                            p2_p = Point(p2_wgs84[0], p2_wgs84[1])
-                            p2_width = m.width_at(p2_p)
+                        start_index = candidate_index * len(p1_samples)
+                        candidate_widths = p2_widths[
+                            start_index : start_index + len(p1_samples)
+                        ]
+                        for (p1, p2), p1_width, p2_width in zip(
+                            samples, p1_widths, candidate_widths
+                        ):
                             if p2_width <= 0:
                                 continue
                             overlaps.append((p1_width/2 + p2_width/2 - local_distance(p2, p1))/ p2_width)
-                        new_segs.append((new_start, new_end))
+                        new_segs.append(new_seg)
                         scores.append(np.linalg.norm(np.asarray(overlaps) - 0.15))
                     best_i = np.argmin(scores)
                     best_new_seg = new_segs[best_i]
@@ -366,5 +408,34 @@ if __name__ == "__main__":
     cds = cds.explode()
     cdp = gpd.GeoDataFrame( pd.concat(cut_down_plans))
     cdp = cdp.explode()
+
+    if args.n_agents == 2:
+        split_plans = []
+        for plan_line in cdp.to_crs(utils.wgs84).geometry:
+            plan_gdf = gpd.GeoDataFrame(
+                geometry=[plan_line], crs=utils.wgs84
+            )
+            split_plan = utils.split_plan_between_agents(m, plan_gdf)
+            split_plans.append(
+                gpd.GeoDataFrame.from_features(
+                    split_plan["features"], crs=utils.wgs84
+                )
+            )
+        cdp = gpd.GeoDataFrame(
+            pd.concat(split_plans, ignore_index=True), crs=utils.wgs84
+        )
+
+        agent_swaths = [
+            m.simple_survey_line(
+                gpd.GeoDataFrame(
+                    geometry=[agent_line], crs=utils.wgs84
+                ).to_crs("EPSG:3857"),
+                width_multiplier=1 / args.n_agents,
+            )
+            for agent_line in cdp.geometry
+        ]
+        cds = gpd.GeoDataFrame(
+            pd.concat(agent_swaths, ignore_index=True), crs=utils.wgs84
+        )
 
     print(gpd.GeoDataFrame(pd.concat([cdp.to_crs("epsg:4326"), cds.to_crs("epsg:4326")])).to_json())
