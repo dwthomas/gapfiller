@@ -526,4 +526,26 @@ if __name__ == "__main__":
     output = gpd.GeoDataFrame(
         pd.concat([cdp.to_crs("epsg:4326"), cds.to_crs("epsg:4326")])
     )
-    print(connect_swaths(output).to_json())
+    connected_output = connect_swaths(output)
+    connected_path = connected_output.loc[
+        connected_output.geometry.geom_type == "LineString"
+    ]
+    connected_path_m = connected_path.to_crs("EPSG:3857")
+    full_path_width_multiplier = 1 / args.n_agents if args.n_agents == 2 else 1.0
+    full_path_swath = m.simple_survey_line(
+        connected_path_m,
+        width_multiplier=full_path_width_multiplier,
+        dissolve=False,
+    ).to_crs(connected_output.crs)
+    dissolved_full_path_swath = gpd.GeoDataFrame(
+        geometry=[full_path_swath.geometry.union_all()],
+        crs=full_path_swath.crs,
+    )
+    connected_output = gpd.GeoDataFrame(
+        pd.concat(
+            [connected_output, full_path_swath, dissolved_full_path_swath],
+            ignore_index=True,
+        ),
+        crs=connected_output.crs,
+    )
+    print(connected_output.to_json())
