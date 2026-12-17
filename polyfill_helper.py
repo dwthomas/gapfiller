@@ -526,7 +526,11 @@ if __name__ == "__main__":
     output = gpd.GeoDataFrame(
         pd.concat([cdp.to_crs("epsg:4326"), cds.to_crs("epsg:4326")])
     )
+    output["layer"] = "original_swath"
     connected_output = connect_swaths(output)
+    connected_output.loc[
+        connected_output.geometry.geom_type == "LineString", "layer"
+    ] = "connected_path"
     connected_path = connected_output.loc[
         connected_output.geometry.geom_type == "LineString"
     ]
@@ -537,10 +541,12 @@ if __name__ == "__main__":
         width_multiplier=full_path_width_multiplier,
         dissolve=False,
     ).to_crs(connected_output.crs)
+    full_path_swath["layer"] = "connected_swath_piece"
     dissolved_full_path_swath = gpd.GeoDataFrame(
         geometry=[full_path_swath.geometry.union_all()],
         crs=full_path_swath.crs,
     )
+    dissolved_full_path_swath["layer"] = "connected_swath_union"
     connected_output = gpd.GeoDataFrame(
         pd.concat(
             [connected_output, full_path_swath, dissolved_full_path_swath],

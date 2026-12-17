@@ -32,7 +32,7 @@ find_package(GeographicLib REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GDAL REQUIRED gdal)
 
-find_package(s2 REQUIRED)
+# find_package(s2 REQUIRED)
 
 # add_executable(preprocess_maps preprocess_maps.cpp)
 # target_include_directories(preprocess_maps PUBLIC ${GDAL_INCLUDE_DIRS})
@@ -52,5 +52,5 @@ TARGET_LINK_LIBRARIES(local_search PUBLIC GeographicLib)
 # TARGET_LINK_LIBRARIES(local_search_s2 PUBLIC s2::s2)
 
 
-add_executable(s2_test s2_test.cpp)
-target_link_libraries(s2_test PRIVATE s2::s2)
+# add_executable(s2_test s2_test.cpp)
+# target_link_libraries(s2_test PRIVATE s2::s2)
