@@ -43,7 +43,7 @@ pkg_check_modules(GDAL REQUIRED gdal)
 add_executable(local_search local_search.cpp dataset_load.cpp)
 target_include_directories(local_search PUBLIC ${GDAL_INCLUDE_DIRS})
 target_link_directories(local_search PUBLIC ${GDAL_LIBRARY_DIRS})
-target_link_libraries(local_search PUBLIC s2::s2 ${GDAL_LIBRARIES})
+target_link_libraries(local_search PUBLIC ${GDAL_LIBRARIES})
 TARGET_LINK_LIBRARIES(local_search PUBLIC ${Boost_LIBRARIES})
 
 TARGET_LINK_LIBRARIES(local_search PUBLIC GeographicLib)

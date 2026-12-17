@@ -3,6 +3,7 @@
 #include "dataset_load.hpp" 
 #include "dataset_load.hpp"
 #include <fstream>
+#include <iostream>
 
 #include <nlohmann/json.hpp>
 
