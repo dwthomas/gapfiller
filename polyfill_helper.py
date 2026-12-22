@@ -12,15 +12,20 @@ import geopandas as gpd
 from shapely import Polygon, LineString, Point
 from shapely.geometry import box
 from shapely.affinity import translate
-from shapely.ops import linemerge, substring, unary_union
+from shapely.ops import linemerge, substring
 
-from beam import utils
 from pyproj import CRS, Transformer
 
 import pandas as pd
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from matplotlib import pyplot as plt
+
+from beam import utils
+from segment_valleys import (
+    plot_valley_diagnostic,
+    segment_valleys_with_centerlines,
+)
 
 faulthandler.enable(file=sys.stderr, all_threads=True)
 
@@ -341,77 +346,10 @@ def cluster_centroids(centroids: np.ndarray, n_clusters: int) -> np.ndarray:
     return labels
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Helper for gapfiller")
-    parser.add_argument("--polygon", type=str, default = None, help="Polygon file (GeoJSON)")
-    parser.add_argument("--tmpdir", type=str, default="/tmp", help="Temporary directory for intermediate files. Default: /tmp")
-    parser.add_argument("--keep-tmp", action="store_true", help="Keep temporary files after execution. Default: False")
-    parser.add_argument(
-        "--gebco-dir",
-        type=existing_dir,
-        default="gebco_raster/",
-        help="Path to folder containing the GEBCO dataset (must exist). Default: gebco_raster/",
-    )
-    parser.add_argument(
-        "--extinction",
-        type=str,
-        default="EM302nautilus.txt",
-        help="Extinction curve filename or comma-separated extinction curve. Default: EM302nautilus.txt\nExample: --extinction EM302nautilus.txt or --extinction 0.0 5.6,1608.0 6.6,3000.0 3.133,4000.0 2.205,5000.0 1.644,6000.0 1.198, ..."
-    )
-    parser.add_argument("--swath", action="store_true", help="Emit swath in addition to centerline.", default=False)
-    parser.add_argument(
-        "--n-agents",
-        type=int,
-        default=1,
-        help="Number of agents. Segment length is controlled by --max-segment-length-km.",
-    )
-    parser.add_argument(
-        "--max-segment-length-km",
-        type=float,
-        default=25.0,
-        help="Maximum multi-agent route segment length in kilometers. Default: 25.",
-    )
-    parser.add_argument("--unmapped_file", type=str, help="Path to output unmapped raster file")
-    args = parser.parse_args()
-    if args.n_agents < 1:
-        parser.error("--n-agents must be at least 1.")
-    if args.max_segment_length_km <= 0:
-        parser.error("--max-segment-length-km must be greater than 0.")
-
-    transformer_localtowgs = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
-
-    polygon_file = args.polygon
-
-    swath = args.swath
-
-    if polygon_file is not None:
-        polygon = gpd.read_file(polygon_file)
-    else:
-        geojson = json.load(sys.stdin)
-        if geojson.get("type") == "FeatureCollection":
-            features = geojson["features"]
-        elif geojson.get("type") == "Feature":
-            features = [geojson]
-        else:
-            raise ValueError("Standard input must contain a GeoJSON Feature or FeatureCollection.")
-        polygon = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
-
-    centroid = polygon.centroid
-    lon, lat = centroid.x, centroid.y
-
-    aeqd_crs = CRS.from_proj4(
-        f"+proj=aeqd +lat_0={lat} +lon_0={lon} +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
-    )
-
-    m = utils.Map(
-        polygon.envelope,
-        args.gebco_dir,
-        extinction_file=args.extinction,
-        unmapped_raster_path=args.unmapped_file,
-        n_agents=1,
-    )
 
 
+def generate_contour_fill(polygon, m, transformer_localtowgs):
+    """Generate contour-based plans and swaths within the remaining area."""
     data = m.depth_raster
     top, left = 0, 0
     bottom, right = m.depth_raster.shape
@@ -446,6 +384,11 @@ if __name__ == "__main__":
 
     polygon2 = gpd.GeoDataFrame(geometry = polygon.to_crs(epsg=3857).buffer(2500), crs = "EPSG:3857")
     contours_gpd = gpd.overlay(contours_gpd, polygon2.to_crs("EPSG:4326"), "intersection")
+    if contours_gpd.empty:
+        raise ValueError(
+            "No contour lines intersect the remaining polygon; "
+            "cannot generate contour fill."
+        )
 
     cbl = contours_gpd.to_crs("EPSG:3857").length.sort_values()[::-1]
 
@@ -502,7 +445,7 @@ if __name__ == "__main__":
                     segment = [start, end]
                     normal = segment_normal(start, end, direction)
                     midpoint = Point((end_wgs84[0] - start_wgs_84[0])/2 + start_wgs_84[0],(end_wgs84[1] - start_wgs_84[1])/2 + start_wgs_84[1])
-                
+
                     tp = Point((end_wgs84[0] - start_wgs_84[0])/2 + start_wgs_84[0],(end_wgs84[1] - start_wgs_84[1])/2 + start_wgs_84[1])
                     width = m.width_at(tp)
                     p1_samples = list(
@@ -559,7 +502,7 @@ if __name__ == "__main__":
             connected_new_segments = connect_segments(new_segments)
             connected_new_segments = remove_loops(connected_new_segments)
             current_plan = gpd.GeoDataFrame(geometry = [connected_new_segments], crs = "EPSG:4326").to_crs("EPSG:3857")
-            
+
             fixed_line = gpd.GeoDataFrame(geometry = [current_plan.union_all()], crs = current_plan.crs).explode()
             fixed_line = fixed_line.loc[~fixed_line.is_ring]
             try:
@@ -572,7 +515,13 @@ if __name__ == "__main__":
             swaths.append(current_swath.to_crs("EPSG:4326"))
             acc += 1
             cds = gpd.GeoDataFrame( pd.concat(swaths))
-            new_remaining = gpd.overlay(polygon.to_crs("EPSG:3857"), cds.to_crs("EPSG:3857"), "difference").area.values[0]/polygon.to_crs("EPSG:3857").area.values[0]
+            remaining_area = gpd.overlay(
+                polygon.to_crs("EPSG:3857"),
+                cds.to_crs("EPSG:3857"),
+                "difference",
+            )
+            total_area = polygon.to_crs("EPSG:3857").geometry.area.sum()
+            new_remaining = remaining_area.geometry.area.sum() / total_area
             if prev_remaining_area - new_remaining < 0.001:
                 prev_remaining_area = new_remaining
                 break
@@ -581,17 +530,217 @@ if __name__ == "__main__":
     cut_down_swaths = []
     for plan in plans: 
         pruned_plan = gpd.overlay(plan.to_crs("EPSG:3857"), polygon.to_crs("EPSG:3857"), "intersection")
-        if len(pruned_plan.explode()) >1:
-            pruned_plan['geometry'] = pruned_plan.explode().iloc[1:].union_all()
-        # pruned_plan = pruned_plan.explode()
+        if not pruned_plan.empty:
+            pruned_plan = gpd.GeoDataFrame(
+                geometry=[pruned_plan.geometry.union_all()],
+                crs="EPSG:3857",
+            )
         if pruned_plan.to_crs("EPSG:3857").length.sum() > 10:
             cut_down_plans.append(pruned_plan)
             cut_down_swaths.append(m.simple_survey_line(pruned_plan.to_crs("EPSG:3857")))
+
+    if not cut_down_plans:
+        return (
+            gpd.GeoDataFrame(geometry=[], crs="EPSG:3857"),
+            gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"),
+        )
 
     cds = gpd.GeoDataFrame( pd.concat(cut_down_swaths))
     cds = cds.explode()
     cdp = gpd.GeoDataFrame( pd.concat(cut_down_plans))
     cdp = cdp.explode()
+    return cdp, cds
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Helper for gapfiller")
+    parser.add_argument("--polygon", type=str, default = None, help="Polygon file (GeoJSON)")
+    parser.add_argument("--tmpdir", type=str, default="/tmp", help="Temporary directory for intermediate files. Default: /tmp")
+    parser.add_argument("--keep-tmp", action="store_true", help="Keep temporary files after execution. Default: False")
+    parser.add_argument(
+        "--gebco-dir",
+        type=existing_dir,
+        default="gebco_raster/",
+        help="Path to folder containing the GEBCO dataset (must exist). Default: gebco_raster/",
+    )
+    parser.add_argument(
+        "--extinction",
+        type=str,
+        default="EM302nautilus.txt",
+        help="Extinction curve filename or comma-separated extinction curve. Default: EM302nautilus.txt\nExample: --extinction EM302nautilus.txt or --extinction 0.0 5.6,1608.0 6.6,3000.0 3.133,4000.0 2.205,5000.0 1.644,6000.0 1.198, ..."
+    )
+    parser.add_argument("--swath", action="store_true", help="Emit swath in addition to centerline.", default=False)
+    parser.add_argument(
+        "--n-agents",
+        type=int,
+        default=1,
+        help="Number of agents. Segment length is controlled by --max-segment-length-km.",
+    )
+    parser.add_argument(
+        "--max-segment-length-km",
+        type=float,
+        default=25.0,
+        help="Maximum multi-agent route segment length in kilometers. Default: 25.",
+    )
+    parser.add_argument(
+        "--valley-output",
+        type=Path,
+        help=(
+            "Write the original polygon and detected valley paths to this GeoJSON file. "
+            "Default physical thresholds derive from raster resolution and beam width."
+        ),
+    )
+    parser.add_argument(
+        "--valleys-only",
+        action="store_true",
+        help="Write the valley diagnostic and exit before generating swaths.",
+    )
+    parser.add_argument(
+        "--valley-image",
+        type=Path,
+        help="Save a bathymetry map overlay with the input polygon and numbered valleys.",
+    )
+    parser.add_argument("--unmapped_file", type=str, help="Path to output unmapped raster file")
+    args = parser.parse_args()
+    if args.n_agents < 1:
+        parser.error("--n-agents must be at least 1.")
+    if args.max_segment_length_km <= 0:
+        parser.error("--max-segment-length-km must be greater than 0.")
+    if args.valleys_only and args.valley_output is None:
+        parser.error("--valleys-only requires --valley-output.")
+    if args.valley_image is not None and args.valley_output is None:
+        parser.error("--valley-image requires --valley-output.")
+
+    transformer_localtowgs = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+
+    polygon_file = args.polygon
+
+    swath = args.swath
+
+    if polygon_file is not None:
+        polygon = gpd.read_file(polygon_file)
+    else:
+        geojson = json.load(sys.stdin)
+        if geojson.get("type") == "FeatureCollection":
+            features = geojson["features"]
+        elif geojson.get("type") == "Feature":
+            features = [geojson]
+        else:
+            raise ValueError("Standard input must contain a GeoJSON Feature or FeatureCollection.")
+        polygon = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
+
+    centroid = polygon.centroid
+    lon, lat = centroid.x, centroid.y
+
+    aeqd_crs = CRS.from_proj4(
+        f"+proj=aeqd +lat_0={lat} +lon_0={lon} +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
+    )
+
+    m = utils.Map(
+        polygon.envelope,
+        args.gebco_dir,
+        extinction_file=args.extinction,
+        unmapped_raster_path=args.unmapped_file,
+        n_agents=1,
+    )
+
+    valleys, valley_centerlines = segment_valleys_with_centerlines(polygon, m)
+    if args.valley_output is not None:
+        original_features = polygon.to_crs("EPSG:4326").copy()
+        original_features["category"] = "original_polygon"
+        original_features["valley_id"] = pd.Series(
+            pd.NA, index=original_features.index, dtype="Int64"
+        )
+        valley_features = valleys.copy()
+        valley_features["valley_id"] = valley_features["valley_id"].astype("Int64")
+        valley_features["category"] = "valley"
+        original_features["beam_width_change_m"] = np.nan
+        original_features["length_m"] = np.nan
+        diagnostic = gpd.GeoDataFrame(
+            pd.concat(
+                [original_features, valley_features],
+                ignore_index=True,
+            ),
+            crs="EPSG:4326",
+        )
+        diagnostic.to_file(args.valley_output, driver="GeoJSON")
+        if args.valley_image is not None:
+            plot_valley_diagnostic(
+                polygon,
+                m,
+                valleys,
+                args.valley_image,
+            )
+        print(
+            f"Wrote {len(valleys)} valleys and the input polygon to "
+            f"{args.valley_output}"
+            + (
+                f" and the map overlay to {args.valley_image}"
+                if args.valley_image is not None
+                else ""
+            ),
+            file=sys.stderr,
+        )
+        if args.valleys_only:
+            sys.exit(0)
+
+    valley_plans = valley_centerlines[["geometry"]].copy()
+    valley_swaths = gpd.GeoDataFrame(
+        geometry=[],
+        crs="EPSG:4326",
+    )
+    contour_polygon = polygon.copy()
+    if not valley_plans.empty:
+        valley_swaths = m.simple_survey_line(
+            valley_plans.to_crs("EPSG:3857")
+        )
+        polygon_metric = polygon.to_crs("EPSG:3857").geometry.union_all()
+        valley_swath_metric = (
+            valley_swaths.to_crs("EPSG:3857").geometry.union_all()
+            .intersection(polygon_metric)
+        )
+        if valley_swath_metric.is_empty:
+            raise ValueError("Detected valley centerlines produced no in-polygon swath.")
+        valley_swaths = gpd.GeoDataFrame(
+            geometry=[valley_swath_metric],
+            crs="EPSG:3857",
+        ).to_crs("EPSG:4326")
+        remaining_geometry = polygon_metric.difference(
+            valley_swath_metric
+        )
+        contour_polygon = gpd.GeoDataFrame(
+            geometry=[remaining_geometry],
+            crs="EPSG:3857",
+        ).explode(index_parts=False)
+        contour_polygon = contour_polygon.loc[
+            contour_polygon.geometry.geom_type == "Polygon"
+        ].to_crs("EPSG:4326").reset_index(drop=True)
+
+    if contour_polygon.empty:
+        cdp = gpd.GeoDataFrame(geometry=[], crs="EPSG:3857")
+        cds = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    else:
+        cdp, cds = generate_contour_fill(
+            contour_polygon,
+            m,
+            transformer_localtowgs,
+        )
+    if not valley_plans.empty:
+        cdp = gpd.GeoDataFrame(
+            pd.concat(
+                [cdp, valley_plans.to_crs(cdp.crs)],
+                ignore_index=True,
+            ),
+            crs=cdp.crs,
+        )
+    if not valley_swaths.empty:
+        cds = gpd.GeoDataFrame(
+            pd.concat(
+                [cds, valley_swaths.to_crs(cds.crs)],
+                ignore_index=True,
+            ),
+            crs=cds.crs,
+        )
 
     if args.n_agents == 1:
         agent_plans = [cdp.to_crs(utils.wgs84)]
