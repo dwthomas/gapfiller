@@ -4,6 +4,7 @@ import sys
 import faulthandler
 from pathlib import Path
 import argparse
+import json
 
 import geopandas as gpd
 
@@ -11,7 +12,7 @@ import geopandas as gpd
 from shapely import Polygon, LineString, Point
 from shapely.geometry import box
 from shapely.affinity import translate
-from shapely.ops import linemerge, unary_union
+from shapely.ops import linemerge, substring, unary_union
 
 from beam import utils
 from pyproj import CRS, Transformer
@@ -20,8 +21,6 @@ import pandas as pd
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from matplotlib import pyplot as plt
-
-from io import StringIO
 
 faulthandler.enable(file=sys.stderr, all_threads=True)
 
@@ -262,6 +261,86 @@ def connect_swaths(output: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         pd.concat([non_lines, path_row], ignore_index=True), crs=output.crs
     )
 
+
+def split_line_by_length(line: LineString, max_length: float) -> list[LineString]:
+    """Split at every existing vertex and subdivide edges longer than max_length."""
+    if max_length <= 0:
+        raise ValueError("Maximum segment length must be positive.")
+    segments = []
+    for start, end in zip(line.coords[:-1], line.coords[1:]):
+        edge = LineString([start, end])
+        if edge.length == 0:
+            continue
+        n_segments = max(int(np.ceil(edge.length / max_length)), 1)
+        for index in range(n_segments):
+            segment = substring(
+                edge,
+                edge.length * index / n_segments,
+                edge.length * (index + 1) / n_segments,
+            )
+            if segment.geom_type == "LineString" and segment.length > 0:
+                segments.append(segment)
+    return segments
+
+
+def cluster_centroids(centroids: np.ndarray, n_clusters: int) -> np.ndarray:
+    """Assign points to deterministic k-means clusters."""
+    if n_clusters < 1:
+        raise ValueError("The number of clusters must be positive.")
+    if n_clusters > len(centroids):
+        raise ValueError("There must be at least one segment per agent.")
+
+    selected = [0]
+    nearest_distances = np.sum((centroids - centroids[0]) ** 2, axis=1)
+    while len(selected) < n_clusters:
+        nearest_distances[selected] = -1
+        next_index = int(np.argmax(nearest_distances))
+        selected.append(next_index)
+        distances = np.sum((centroids - centroids[next_index]) ** 2, axis=1)
+        nearest_distances = np.minimum(nearest_distances, distances)
+        nearest_distances[selected] = -1
+
+    centers = centroids[selected].copy()
+    labels = None
+    for _ in range(100):
+        distances = np.sum(
+            (centroids[:, np.newaxis, :] - centers[np.newaxis, :, :]) ** 2,
+            axis=2,
+        )
+        new_labels = np.argmin(distances, axis=1)
+        for cluster_index in range(n_clusters):
+            members = centroids[new_labels == cluster_index]
+            if len(members):
+                centers[cluster_index] = members.mean(axis=0)
+            else:
+                nearest_cluster_distances = distances[
+                    np.arange(len(centroids)), new_labels
+                ]
+                centers[cluster_index] = centroids[
+                    int(np.argmax(nearest_cluster_distances))
+                ]
+        if labels is not None and np.array_equal(labels, new_labels):
+            labels = new_labels
+            break
+        labels = new_labels
+
+    counts = np.bincount(labels, minlength=n_clusters)
+    for cluster_index in np.flatnonzero(counts == 0):
+        distances = np.sum(
+            (centroids - centers[labels]) ** 2,
+            axis=1,
+        )
+        movable = np.flatnonzero(counts[labels] > 1)
+        if not len(movable):
+            raise ValueError("Could not assign at least one segment to each agent.")
+        point_index = movable[int(np.argmax(distances[movable]))]
+        counts[labels[point_index]] -= 1
+        labels[point_index] = cluster_index
+        counts[cluster_index] += 1
+
+    return labels
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Helper for gapfiller")
     parser.add_argument("--polygon", type=str, default = None, help="Polygon file (GeoJSON)")
@@ -284,10 +363,20 @@ if __name__ == "__main__":
         "--n-agents",
         type=int,
         default=1,
-        help="Number of agents. Default: 1.",
+        help="Number of agents. Segment length is controlled by --max-segment-length-km.",
+    )
+    parser.add_argument(
+        "--max-segment-length-km",
+        type=float,
+        default=25.0,
+        help="Maximum multi-agent route segment length in kilometers. Default: 25.",
     )
     parser.add_argument("--unmapped_file", type=str, help="Path to output unmapped raster file")
     args = parser.parse_args()
+    if args.n_agents < 1:
+        parser.error("--n-agents must be at least 1.")
+    if args.max_segment_length_km <= 0:
+        parser.error("--max-segment-length-km must be greater than 0.")
 
     transformer_localtowgs = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
 
@@ -295,7 +384,17 @@ if __name__ == "__main__":
 
     swath = args.swath
 
-    polygon = gpd.read_file(polygon_file if polygon_file is not None else StringIO(sys.stdin.read()))
+    if polygon_file is not None:
+        polygon = gpd.read_file(polygon_file)
+    else:
+        geojson = json.load(sys.stdin)
+        if geojson.get("type") == "FeatureCollection":
+            features = geojson["features"]
+        elif geojson.get("type") == "Feature":
+            features = [geojson]
+        else:
+            raise ValueError("Standard input must contain a GeoJSON Feature or FeatureCollection.")
+        polygon = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
 
     centroid = polygon.centroid
     lon, lat = centroid.x, centroid.y
@@ -309,7 +408,7 @@ if __name__ == "__main__":
         args.gebco_dir,
         extinction_file=args.extinction,
         unmapped_raster_path=args.unmapped_file,
-        n_agents=args.n_agents,
+        n_agents=1,
     )
 
 
@@ -494,64 +593,102 @@ if __name__ == "__main__":
     cdp = gpd.GeoDataFrame( pd.concat(cut_down_plans))
     cdp = cdp.explode()
 
-    if args.n_agents == 2:
-        split_plans = []
-        for plan_line in cdp.to_crs(utils.wgs84).geometry:
-            plan_gdf = gpd.GeoDataFrame(
-                geometry=[plan_line], crs=utils.wgs84
+    if args.n_agents == 1:
+        agent_plans = [cdp.to_crs(utils.wgs84)]
+        agent_swaths = [cds.to_crs(utils.wgs84)]
+    else:
+        plans_metric = cdp.to_crs(aeqd_crs)
+        total_length = plans_metric.geometry.length.sum()
+        if total_length < args.n_agents:
+            raise ValueError(
+                "The planned route is too short to create one segment per agent."
             )
-            split_plan = utils.split_plan_between_agents(m, plan_gdf)
-            split_plans.append(
-                gpd.GeoDataFrame.from_features(
-                    split_plan["features"], crs=utils.wgs84
+        segment_length = min(
+            args.max_segment_length_km * 1000, total_length / args.n_agents
+        )
+        segments = [
+            segment
+            for geometry in plans_metric.geometry
+            for segment in split_line_by_length(geometry, segment_length)
+        ]
+        if len(segments) < args.n_agents:
+            raise ValueError("There must be at least one route segment per agent.")
+
+        segment_centroids = np.asarray(
+            [[segment.centroid.x, segment.centroid.y] for segment in segments]
+        )
+        labels = cluster_centroids(segment_centroids, args.n_agents)
+        agent_plans = []
+        agent_swaths = []
+        for agent_index in range(args.n_agents):
+            agent_plan = gpd.GeoDataFrame(
+                geometry=[
+                    segments[index]
+                    for index, label in enumerate(labels)
+                    if label == agent_index
+                ],
+                crs=aeqd_crs,
+            ).to_crs(utils.wgs84)
+            agent_plans.append(agent_plan)
+            agent_swaths.append(
+                gpd.GeoDataFrame(
+                    pd.concat(
+                        [
+                            m.simple_survey_line(
+                                gpd.GeoDataFrame(
+                                    geometry=[line], crs=utils.wgs84
+                                ).to_crs("EPSG:3857"),
+                                width_multiplier=1.0,
+                            )
+                            for line in agent_plan.geometry
+                        ],
+                        ignore_index=True,
+                    ),
+                    crs=utils.wgs84,
                 )
             )
-        cdp = gpd.GeoDataFrame(
-            pd.concat(split_plans, ignore_index=True), crs=utils.wgs84
-        )
 
-        agent_swaths = [
-            m.simple_survey_line(
-                gpd.GeoDataFrame(
-                    geometry=[agent_line], crs=utils.wgs84
-                ).to_crs("EPSG:3857"),
-                width_multiplier=1 / args.n_agents,
-            )
-            for agent_line in cdp.geometry
+    all_agent_outputs = []
+    for agent_index, (agent_plan, agent_swath) in enumerate(
+        zip(agent_plans, agent_swaths), start=1
+    ):
+        output = gpd.GeoDataFrame(
+            pd.concat([agent_plan, agent_swath], ignore_index=True),
+            crs=utils.wgs84,
+        )
+        output["layer"] = "original_swath"
+        connected_output = connect_swaths(output)
+        connected_output.loc[
+            connected_output.geometry.geom_type == "LineString", "layer"
+        ] = "connected_path"
+        connected_path = connected_output.loc[
+            connected_output.geometry.geom_type == "LineString"
         ]
-        cds = gpd.GeoDataFrame(
-            pd.concat(agent_swaths, ignore_index=True), crs=utils.wgs84
+        connected_path_m = connected_path.to_crs("EPSG:3857")
+        full_path_swath = m.simple_survey_line(
+            connected_path_m,
+            width_multiplier=1.0,
+            dissolve=False,
+        ).to_crs(connected_output.crs)
+        full_path_swath["layer"] = "connected_swath_piece"
+        dissolved_full_path_swath = gpd.GeoDataFrame(
+            geometry=[full_path_swath.geometry.union_all()],
+            crs=full_path_swath.crs,
         )
+        dissolved_full_path_swath["layer"] = "connected_swath_union"
+        connected_output = gpd.GeoDataFrame(
+            pd.concat(
+                [connected_output, full_path_swath, dissolved_full_path_swath],
+                ignore_index=True,
+            ),
+            crs=connected_output.crs,
+        )
+        connected_output["agent_id"] = agent_index
+        all_agent_outputs.append(connected_output)
 
-    output = gpd.GeoDataFrame(
-        pd.concat([cdp.to_crs("epsg:4326"), cds.to_crs("epsg:4326")])
+    print(
+        gpd.GeoDataFrame(
+            pd.concat(all_agent_outputs, ignore_index=True),
+            crs=all_agent_outputs[0].crs,
+        ).to_json()
     )
-    output["layer"] = "original_swath"
-    connected_output = connect_swaths(output)
-    connected_output.loc[
-        connected_output.geometry.geom_type == "LineString", "layer"
-    ] = "connected_path"
-    connected_path = connected_output.loc[
-        connected_output.geometry.geom_type == "LineString"
-    ]
-    connected_path_m = connected_path.to_crs("EPSG:3857")
-    full_path_width_multiplier = 1 / args.n_agents if args.n_agents == 2 else 1.0
-    full_path_swath = m.simple_survey_line(
-        connected_path_m,
-        width_multiplier=full_path_width_multiplier,
-        dissolve=False,
-    ).to_crs(connected_output.crs)
-    full_path_swath["layer"] = "connected_swath_piece"
-    dissolved_full_path_swath = gpd.GeoDataFrame(
-        geometry=[full_path_swath.geometry.union_all()],
-        crs=full_path_swath.crs,
-    )
-    dissolved_full_path_swath["layer"] = "connected_swath_union"
-    connected_output = gpd.GeoDataFrame(
-        pd.concat(
-            [connected_output, full_path_swath, dissolved_full_path_swath],
-            ignore_index=True,
-        ),
-        crs=connected_output.crs,
-    )
-    print(connected_output.to_json())
